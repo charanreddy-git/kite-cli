@@ -83,11 +83,25 @@ pub(in crate::tui::app) fn gtt_edit_refusal(gtt: &Gtt) -> Option<String> {
     }
 
     // The ticket writes LIMIT legs only, so another type would be lost.
-    let leg = gtt.orders.iter().find(|leg| leg.order_type != "LIMIT")?;
-    Some(format!(
-        "GTT {} places a {} order, which the TUI cannot edit; modify it on Kite Web",
-        gtt.id, leg.order_type
-    ))
+    if let Some(leg) = gtt.orders.iter().find(|leg| leg.order_type != "LIMIT") {
+        return Some(format!(
+            "GTT {} places a {} order, which the TUI cannot edit; modify it on Kite Web",
+            gtt.id, leg.order_type
+        ));
+    }
+
+    // The ticket trails SELL triggers only, so a trailing BUY cannot be edited
+    // without losing its trailing distance.
+    if gtt.trigger_type.starts_with("trailing-")
+        && let Some(leg) = gtt.orders.iter().find(|leg| leg.transaction_type != "SELL")
+    {
+        return Some(format!(
+            "GTT {} is a trailing {} trigger, which the TUI cannot edit; modify it on Kite Web",
+            gtt.id, leg.transaction_type
+        ));
+    }
+
+    None
 }
 
 impl App {
@@ -567,6 +581,33 @@ mod tests {
     }
 
     #[test]
+    fn a_trailing_buy_gtt_is_not_opened_for_editing() {
+        for (trigger_type, legs) in [("trailing-single", 1), ("trailing-two-leg", 2)] {
+            let mut app = test_app();
+            app.list_contracts_for_test(&[("NFO", "INFY26DECFUT", 1001)]);
+            let mut gtt = sell_gtt("NFO", &vec!["NRML"; legs]);
+            gtt.trigger_type = trigger_type.into();
+            gtt.condition.tradingsymbol = "INFY26DECFUT".into();
+            gtt.condition.trailing_points = vec![2.0];
+            for leg in &mut gtt.orders {
+                leg.tradingsymbol = "INFY26DECFUT".into();
+                leg.transaction_type = "BUY".into();
+            }
+            app.on_data(DataEvent::Gtts(Ok(vec![gtt])));
+            app.set_pane(PaneId::OrdersGtt);
+            app.on_key(char_key('m'));
+            assert!(app.modals.is_empty(), "{trigger_type}");
+            let toast = app.toasts().back().expect("refusal toast");
+            assert_eq!(toast.level, crate::tui::app::ToastLevel::Error);
+            assert!(
+                toast.text.contains("trailing BUY") && toast.text.contains("modify it on Kite Web"),
+                "{}",
+                toast.text
+            );
+        }
+    }
+
+    #[test]
     fn gtt_modify_preserves_trailing_type_and_points() {
         let mut app = test_app();
         app.instruments = Some(Arc::new(InstrumentStore::new(vec![master_inst(
@@ -855,12 +896,17 @@ mod tests {
         fired.status = "triggered".into();
         let mut market = saved.clone();
         market.orders[0].order_type = "MARKET".into();
+        let mut trailing_buy = saved.clone();
+        trailing_buy.trigger_type = "trailing-single".into();
+        trailing_buy.condition.trailing_points = vec![2.0];
+        trailing_buy.orders[0].transaction_type = "BUY".into();
         let mut moved = saved.clone();
         moved.condition.exchange = "BSE".into();
         for (now, reason) in [
             (vec![moved], "is for BSE:INFY now"),
             (vec![fired], "triggered now"),
             (vec![market], "places a MARKET order"),
+            (vec![trailing_buy], "trailing BUY"),
             (Vec::new(), "not on your account"),
         ] {
             let mut app = reviewed_gtt_modify(&saved);
